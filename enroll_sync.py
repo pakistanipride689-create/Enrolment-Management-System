@@ -334,9 +334,14 @@ def send_mail(subject, body, attachments, to=None):
     to = to or [x for x in re.split(r'[;,\s]+', cfg['mail_to']) if x] or [cfg['mail_user'].strip()]
     s = _smtp_login()
     try:
-        msg = EmailMessage(); msg['From'], msg['To'], msg['Subject'] = cfg['mail_user'].strip(), ', '.join(to), subject; msg.set_content(body)
-        for name, data in attachments: msg.add_attachment(data, maintype='application', subtype='octet-stream', filename=name)
-        s.send_message(msg)
+        import email.utils
+        msg = EmailMessage(); msg['From'], msg['To'], msg['Subject'] = cfg['mail_user'].strip(), ', '.join(to), subject
+        msg['Date'], msg['Message-ID'] = email.utils.formatdate(localtime=True), email.utils.make_msgid(domain=(cfg['mail_user'].split('@')[-1] or 'localhost')); msg.set_content(body)
+        kinds = {'.xlsx': ('application', 'vnd.openxmlformats-officedocument.spreadsheetml.sheet'), '.zip': ('application', 'zip')}       # real file types: 'octet-stream' attachments are often held back by mail filters
+        for name, data in attachments: msg.add_attachment(data, *kinds.get(os.path.splitext(name)[1].lower(), ('application', 'octet-stream')), filename=name)
+        refused = s.send_message(msg)                                              # {address: error} for every address the server refused
+        if refused: raise ValueError('the mail server refused: ' + '; '.join(f'{a}: {e}' for a, e in refused.items()))
+        log(f'E-mail accepted by {cfg["mail_server"]} for {", ".join(to)} - files: ' + (', '.join(f'{n} ({len(d) // 1024} KB)' for n, d in attachments) or 'none'))
     finally:
         try: s.quit()
         except Exception: pass
@@ -2317,7 +2322,7 @@ def send_daily(auto=False):
     try:
         n = daily_mail()
         if auto: cfg['mail_last'] = date.today().isoformat(); save_json(CFG_FILE, cfg)          # only the scheduled e-mail counts as 'sent today'
-        MAIL['status'] = f'Last e-mail sent {datetime.now():%d %b %H:%M} ({n} activity entries)'; log(MAIL['status'])
+        MAIL['status'] = f'Last e-mail sent {datetime.now():%d %b %H:%M} to {cfg["mail_to"].strip() or cfg["mail_user"].strip()} ({n} activity entries)'; log(MAIL['status'])
     except Exception as e:
         MAIL['status'] = f'E-mail FAILED: {e}'; log(MAIL['status'])
 
