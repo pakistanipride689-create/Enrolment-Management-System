@@ -289,15 +289,17 @@ def export_backup_xlsx(path, search='', flt='All employees'):
     wb.save(path)
 
 
-def make_backup_zip(path):
-    """Zip with the full backup database (all templates) + a readable Excel list."""
+def make_backup_zip(path, with_punches=True):
+    """Zip with the full backup database (all templates) + a readable Excel list. with_punches=False: without the punch logs (they are e-mailed as Excel) - much smaller."""
     tmp = tempfile.mkdtemp()
     dbf, xl = os.path.join(tmp, 'enroll_backup.db'), os.path.join(tmp, 'backup_users.xlsx')
     src = db(); dst = sqlite3.connect(dbf)
-    try: src.backup(dst)
+    try:
+        src.backup(dst)
+        if not with_punches: dst.execute('DELETE FROM punches'); dst.commit(); dst.execute('VACUUM')
     finally: dst.close(); src.close()
     export_backup_xlsx(xl)
-    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z: z.write(dbf, 'enroll_backup.db'); z.write(xl, 'backup_users.xlsx')
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z: z.write(dbf, 'enroll_backup.db'); z.write(xl, 'backup_users.xlsx')
     return os.path.getsize(path)
 
 
@@ -347,29 +349,53 @@ def send_mail(subject, body, attachments, to=None):
         except Exception: pass
 
 
+def split_file(name, data, limit):
+    """A file bigger than `limit` is cut into name.001, name.002 ... (joined again by 7-Zip or: copy /b name.001+name.002 name)."""
+    if len(data) <= limit: return [(name, data)]
+    n = -(-len(data) // limit)
+    return [(f'{name}.{i + 1:03d}', data[i * limit:(i + 1) * limit]) for i in range(n)]
+
+
+def pack_mails(files, limit):
+    """[(name, bytes)] -> list of e-mails, each a list of files that together stay below `limit` bytes."""
+    mails, cur, size = [], [], 0
+    for f in files:
+        if cur and size + len(f[1]) > limit: mails.append(cur); cur, size = [], 0
+        cur.append(f); size += len(f[1])
+    if cur: mails.append(cur)
+    return mails or [[]]
+
+
 def daily_mail():
-    """Send today's activity report + the backup. Raises on any problem."""
+    """Send today's activity report + punch logs + the backup. Too big for one e-mail (Gmail allows 25 MB in all) = several e-mails. Raises on any problem."""
     flush_events(); day = date.today(); tmp = tempfile.mkdtemp()
+    limit = int(float(cfg.get('mail_max_mb') or 14) * 1024 * 1024)                 # raw size per e-mail; the mail grows by about a third when it is encoded
     rep = os.path.join(tmp, f'Activity_Report_{day:%Y-%m-%d}.xlsx'); n = export_report(rep, day, day)
-    zp = os.path.join(tmp, f'Backup_{day:%Y-%m-%d}.zip'); size = make_backup_zip(zp)
     rows = query_events(day, day); cnt = lambda k: sum(1 for r in rows if r[1] == k)
     nb, fpn, fcn, cdn, last = backup_stats()
     body = (f'Enroll Sync - daily report {day:%d %b %Y}\n\nEnrollments transferred: {cnt("TRANSFER")}\nDeletions: {cnt("DELETE")}\nBackup entries saved / updated: {cnt("BACKUP")}\n\n'
             f'Backup now holds {nb} employees ({fpn} with fingerprints, {fcn} with face, {cdn} with RFID card).\n')
-    atts = [(os.path.basename(rep), open(rep, 'rb').read())]
-    if size <= 20 * 1024 * 1024: atts.append((os.path.basename(zp), open(zp, 'rb').read()))
-    else: body += f'\nThe backup file is {size // 1048576} MB - too big to attach. It is in the backup folder: {os.path.dirname(db_path())}\n'
+    files = [(os.path.basename(rep), open(rep, 'rb').read())]
     pr = query_punches(after_id=int(cfg.get('mail_log_id') or 0))                  # every punch that was not e-mailed yet
     if pr:
-        pp = os.path.join(tmp, f'Punch_Logs_{day:%Y-%m-%d}.xlsx'); export_punches(pp, pr)
-        body += f'\nPunch logs in the attached Excel file: {len(pr)} punches ({pr[0][1]} to {pr[-1][1]}).\n'
-        if os.path.getsize(pp) <= 20 * 1024 * 1024: atts.append((os.path.basename(pp), open(pp, 'rb').read()))
-        else:
-            keep = os.path.join(os.path.dirname(db_path()), os.path.basename(pp)); shutil.copy(pp, keep)
-            body += f'The punch log file is too big to attach. It is in the backup folder: {keep}\n'
+        body += f'\nPunch logs in the attached Excel file(s): {len(pr)} punches ({pr[0][1]} to {pr[-1][1]}).\n'
+        for k in range(0, len(pr), 200000):                                        # about 200 000 punches per Excel file
+            pp = os.path.join(tmp, f'Punch_Logs_{day:%Y-%m-%d}' + (f'_part{k // 200000 + 1}' if len(pr) > 200000 else '') + '.xlsx'); export_punches(pp, pr[k:k + 200000])
+            files += split_file(os.path.basename(pp), open(pp, 'rb').read(), limit)
     else: body += '\nNo new punch logs since the last e-mail.\n'
-    send_mail(f'Enroll Sync daily report {day:%d %b %Y}', body, atts)
-    if pr: cfg['mail_log_id'] = max(r[0] for r in pr); save_json(CFG_FILE, cfg)      # only after the e-mail really went out
+    zp = os.path.join(tmp, f'Backup_{day:%Y-%m-%d}.zip'); size = make_backup_zip(zp, with_punches=False)
+    if size > limit * 8:
+        body += f'\nThe backup file is {size // 1048576} MB - too big to e-mail. It is in the backup folder: {os.path.dirname(db_path())}\n'
+    else:
+        parts = split_file(os.path.basename(zp), open(zp, 'rb').read(), limit); files += parts
+        if len(parts) > 1:
+            body += (f'\nThe backup is sent in {len(parts)} parts ({parts[0][0]} ... {parts[-1][0]}). Save all parts in one folder, then open the first one with 7-Zip, or in Command Prompt: '
+                     f'copy /b {parts[0][0]}+' + '+'.join(p[0] for p in parts[1:]) + f' {os.path.basename(zp)}\n')
+    mails = pack_mails(files, limit); total = len(mails); subject = f'Enroll Sync daily report {day:%d %b %Y}'
+    for i, atts in enumerate(mails, 1):
+        send_mail(subject + (f' ({i}/{total})' if total > 1 else ''), body if i == 1 else f'Enroll Sync daily report {day:%d %b %Y} - part {i} of {total}. The explanation is in part 1.\n', atts)
+        if i < total: time.sleep(3)
+    if pr: cfg['mail_log_id'] = max(r[0] for r in pr); save_json(CFG_FILE, cfg)      # only after every e-mail really went out
     return n
 
 
